@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EMBERFALL TACTICS — terrain decides</title>
+<style>
+  body { margin:0; background:#17130f; color:#f2e7d5; font-family:Georgia,serif;
+         display:flex; flex-direction:column; align-items:center; }
+  h1 { margin:10px 0 2px; letter-spacing:4px; font-size:30px; color:#ffb26b; }
+  p.sub { margin:0 0 8px; color:#cbb894; font-style:italic; }
+  canvas { border:2px solid #6b4f2a; border-radius:8px; box-shadow:0 12px 40px #000a; }
+  #hud { width:960px; display:flex; justify-content:space-between; padding:8px 2px;
+         font-size:15px; }
+  button { background:#8a3b26; color:#ffe9d2; border:1px solid #ffb26b;
+           padding:6px 14px; border-radius:6px; font-family:Georgia,serif; cursor:pointer; }
+</style>
+</head>
+<body>
+<h1>EMBERFALL TACTICS</h1>
+<p class="sub">6 classes · 5 maps · high ground, forest cover and ember vents decide every fight</p>
+<canvas id="cv" width="960" height="560"></canvas>
+<div id="hud">
+  <span id="status"></span>
+  <span><button id="end">End turn</button> <button id="skill">Use skill</button></span>
+</div>
+<script type="module">
+import { CLASSES, MAPS, TERRAIN, TILE_OF, terrainAt, damageAfterCover, reachable } from "./src/data.js";
+
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+const TILE = 72, OX = 120, OY = 36;
+const params = new URLSearchParams(location.search);
+const shot = params.get("shot");
+
+let mapIndex = 0, round = 1, phase = "player", log = [];
+let units = [], selected = null, moveTiles = new Map(), attackTiles = [];
+
+function makeUnit(classId, side, x, y) {
+  const c = CLASSES.find((k) => k.id === classId);
+  return { ...c, classId, side, x, y, hpNow: c.hp, apNow: c.ap, acted: false };
+}
+
+function loadMap(i) {
+  mapIndex = i; round = 1; phase = "player"; selected = null;
+  const map = MAPS[i];
+  units = [
+    makeUnit("blade", "player", 3, 6), makeUnit("archer", "player", 0, 6),
+    makeUnit("warden", "player", 2, 6), makeUnit("medic", "player", 0, 5),
+    ...map.enemies.map((e, k) => makeUnit(e, "enemy", 8 - (k % 2), 1 + k)),
+  ];
+  log = [map.name + " — " + map.objective];
+}
+
+function occupiedSet(except) {
+  return new Set(units.filter((u) => u.hpNow > 0 && u !== except).map((u) => u.x + "," + u.y));
+}
+
+function intentOf(u) {
+  // Honest intent: exactly what the enemy will do on its turn.
+  const targets = units.filter((t) => t.side === "player" && t.hpNow > 0);
+  if (!targets.length) return "—";
+  const t = targets.sort((a, b) =>
+    (Math.abs(a.x - u.x) + Math.abs(a.y - u.y)) - (Math.abs(b.x - u.x) + Math.abs(b.y - u.y)))[0];
+  const dist = Math.abs(t.x - u.x) + Math.abs(t.y - u.y);
+  const dmg = damageAfterCover(u.dmg, terrainAt(MAPS[mapIndex], t.x, t.y), terrainAt(MAPS[mapIndex], u.x, u.y));
+  return dist <= u.move + u.range ? `→ ${t.name} for ${dmg}` : `advance on ${t.name}`;
+}
+
+function draw() {
+  const map = MAPS[mapIndex];
+  ctx.fillStyle = "#241c14"; ctx.fillRect(0, 0, 960, 560);
+  ctx.fillStyle = "#ffb26b"; ctx.font = "bold 20px Georgia";
+  ctx.fillText(map.name, OX, 28);
+  ctx.fillStyle = "#cbb894"; ctx.font = "15px Georgia";
+  ctx.fillText("Round " + round + " · " + (phase === "player" ? "Your move" : "Enemy turn") +
+    " · " + map.objective, 560, 28);
+  for (let y = 0; y < 7; y++) for (let x = 0; x < 10; x++) {
+    const t = terrainAt(map, x, y);
+    ctx.fillStyle = t.color;
+    ctx.fillRect(OX + x * TILE + 1, OY + y * TILE + 1, TILE - 2, TILE - 2);
+    if (TILE_OF[map.rows[y][x]] === "forest") {
+      ctx.fillStyle = "#2f5d33";
+      for (const [dx, dy] of [[22, 30], [48, 22], [36, 50]]) {
+        ctx.beginPath(); ctx.moveTo(OX + x * TILE + dx, OY + y * TILE + dy - 16);
+        ctx.lineTo(OX + x * TILE + dx - 11, OY + y * TILE + dy + 12);
+        ctx.lineTo(OX + x * TILE + dx + 11, OY + y * TILE + dy + 12); ctx.fill();
+      }
+    }
+    if (TILE_OF[map.rows[y][x]] === "hill") {
+      ctx.fillStyle = "#96855a";
+      ctx.beginPath(); ctx.moveTo(OX + x * TILE + 40, OY + y * TILE + 14);
+      ctx.lineTo(OX + x * TILE + 14, OY + y * TILE + 62);
+      ctx.lineTo(OX + x * TILE + 66, OY + y * TILE + 62); ctx.fill();
+      ctx.fillStyle = "#fff3d6"; ctx.font = "bold 13px Georgia";
+      ctx.fillText("+2 dmg", OX + x * TILE + 24, OY + y * TILE + 74);
+    }
+    if (TILE_OF[map.rows[y][x]] === "vent") {
+      ctx.fillStyle = "#ff7a3c";
+      ctx.beginPath(); ctx.arc(OX + x * TILE + 40, OY + y * TILE + 40, 13, 0, 7); ctx.fill();
+      ctx.fillStyle = "#ffd23c";
+      ctx.beginPath(); ctx.arc(OX + x * TILE + 40, OY + y * TILE + 40, 7, 0, 7); ctx.fill();
+    }
+    if (TILE_OF[map.rows[y][x]] === "water") {
+      ctx.strokeStyle = "#7fc4e8"; ctx.lineWidth = 2;
+      for (const dy of [26, 44]) {
+        ctx.beginPath();
+        ctx.moveTo(OX + x * TILE + 12, OY + y * TILE + dy);
+        ctx.quadraticCurveTo(OX + x * TILE + 40, OY + y * TILE + dy - 8, OX + x * TILE + 68, OY + y * TILE + dy);
+        ctx.stroke();
+      }
+    }
+  }
+  for (const key of moveTiles.keys()) {
+    const [x, y] = key.split(",").map(Number);
+    ctx.fillStyle = "rgba(127,196,232,0.45)";
+    ctx.fillRect(OX + x * TILE + 3, OY + y * TILE + 3, TILE - 6, TILE - 6);
+  }
+  for (const [x, y] of attackTiles) {
+    ctx.strokeStyle = "#ff5040"; ctx.lineWidth = 3;
+    ctx.strokeRect(OX + x * TILE + 4, OY + y * TILE + 4, TILE - 8, TILE - 8);
+  }
+  for (const u of units) {
+    if (u.hpNow <= 0) continue;
+    const cx = OX + u.x * TILE + TILE / 2, cy = OY + u.y * TILE + 34;
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.beginPath(); ctx.ellipse(cx, cy + 26, 24, 7, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = u.color;
+    ctx.beginPath(); ctx.arc(cx, cy, 24, 0, 7); ctx.fill();
+    ctx.strokeStyle = u.side === "player" ? "#ffe9d2" : "#2b0f08"; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = "#1c1410"; ctx.font = "bold 22px Georgia"; ctx.textAlign = "center";
+    ctx.fillText(u.glyph, cx, cy + 8); ctx.textAlign = "left";
+    ctx.fillStyle = "#000a"; ctx.fillRect(cx - 26, cy - 38, 52, 8);
+    ctx.fillStyle = u.hpNow / u.hp > 0.4 ? "#7ac74f" : "#e84a4a";
+    ctx.fillRect(cx - 25, cy - 37, 50 * Math.max(0, u.hpNow) / u.hp, 6);
+    ctx.fillStyle = "#fff"; ctx.font = "11px Georgia"; ctx.textAlign = "center";
+    ctx.fillText(u.hpNow + "/" + u.hp, cx, cy - 42); ctx.textAlign = "left";
+    if (u.side === "enemy") {
+      ctx.fillStyle = "#ffd9c9"; ctx.font = "12px Georgia"; ctx.textAlign = "center";
+      ctx.fillText(intentOf(u), cx, cy + 44); ctx.textAlign = "left";
+    }
+    if (u === selected) {
+      ctx.strokeStyle = "#ffd23c"; ctx.lineWidth = 3;
+      ctx.strokeRect(OX + u.x * TILE + 2, OY + u.y * TILE + 2, TILE - 4, TILE - 4);
+    }
+  }
+  document.getElementById("status").textContent =
+    (selected ? `${selected.name} · AP ${selected.apNow} · ${selected.skill}: ${selected.skillText} · ` : "") +
+    log.slice(-2).join(" · ");
+}
+
+function select(u) {
+  selected = u;
+  moveTiles = u && u.apNow > 0 ? reachable(MAPS[mapIndex], u, u.move, occupiedSet(u)) : new Map();
+  attackTiles = [];
+  if (u) for (const e of units) {
+    if (e.side !== u.side && e.hpNow > 0 &&
+        Math.abs(e.x - u.x) + Math.abs(e.y - u.y) <= u.range) attackTiles.push([e.x, e.y]);
+  }
+  draw();
+}
+
+function checkEnd() {
+  const foes = units.filter((u) => u.side === "enemy" && u.hpNow > 0).length;
+  const mine = units.filter((u) => u.side === "player" && u.hpNow > 0).length;
+  if (!foes) {
+    log.push(mapIndex < 4 ? "Victory! Next map unlocked." : "EMBERFALL IS YOURS — campaign complete!");
+    if (mapIndex < 4) setTimeout(() => { loadMap(mapIndex + 1); draw(); }, 900);
+    return true;
+  }
+  if (!mine) { log.push("Defeat — the ember goes out. Reload to retry."); return true; }
+  return false;
+}
+
+function enemyTurn() {
+  phase = "enemy"; draw();
+  for (const u of units.filter((k) => k.side === "enemy" && k.hpNow > 0)) {
+    const targets = units.filter((t) => t.side === "player" && t.hpNow > 0);
+    if (!targets.length) break;
+    const t = targets.sort((a, b) =>
+      (Math.abs(a.x - u.x) + Math.abs(a.y - u.y)) - (Math.abs(b.x - u.x) + Math.abs(b.y - u.y)))[0];
+    let dist = Math.abs(t.x - u.x) + Math.abs(t.y - u.y);
+    if (dist > u.range) {
+      const reach = reachable(MAPS[mapIndex], u, u.move, occupiedSet(u));
+      let best = null, bestScore = Infinity;
+      for (const key of reach.keys()) {
+        const [x, y] = key.split(",").map(Number);
+        const d = Math.abs(t.x - x) + Math.abs(t.y - y);
+        const cover = terrainAt(MAPS[mapIndex], x, y).cover;
+        const score = d - cover * 2 - terrainAt(MAPS[mapIndex], x, y).height;
+        if (score < bestScore) { bestScore = score; best = [x, y]; }
+      }
+      if (best) { u.x = best[0]; u.y = best[1]; }
+      dist = Math.abs(t.x - u.x) + Math.abs(t.y - u.y);
+    }
+    if (dist <= u.range) {
+      const dmg = damageAfterCover(u.dmg, terrainAt(MAPS[mapIndex], t.x, t.y), terrainAt(MAPS[mapIndex], u.x, u.y));
+      t.hpNow -= dmg;
+      log.push(`${u.name} hits ${t.name} for ${dmg}${t.hpNow <= 0 ? " — down!" : ""}`);
+    }
+    const terr = terrainAt(MAPS[mapIndex], u.x, u.y);
+    if (terr.burn) { u.hpNow -= terr.burn; log.push(`${u.name} burns on a vent for ${terr.burn}`); }
+  }
+  round++; phase = "player";
+  for (const u of units) if (u.side === "player") u.apNow = u.ap;
+  selected = null; moveTiles = new Map(); attackTiles = [];
+  checkEnd(); draw();
+}
+
+cv.addEventListener("click", (ev) => {
+  if (phase !== "player") return;
+  const r = cv.getBoundingClientRect();
+  const x = Math.floor((ev.clientX - r.left - OX) / TILE);
+  const y = Math.floor((ev.clientY - r.top - OY) / TILE);
+  const clicked = units.find((u) => u.hpNow > 0 && u.x === x && u.y === y);
+  if (selected && clicked && clicked.side === "enemy" &&
+      Math.abs(clicked.x - selected.x) + Math.abs(clicked.y - selected.y) <= selected.range &&
+      selected.apNow > 0) {
+    const dmg = damageAfterCover(selected.dmg, terrainAt(MAPS[mapIndex], clicked.x, clicked.y),
+      terrainAt(MAPS[mapIndex], selected.x, selected.y));
+    clicked.hpNow -= dmg; selected.apNow--;
+    log.push(`${selected.name} hits ${clicked.name} for ${dmg}${clicked.hpNow <= 0 ? " — down!" : ""}`);
+    if (!checkEnd()) select(selected.apNow > 0 ? selected : null);
+    draw(); return;
+  }
+  if (selected && moveTiles.has(x + "," + y) && selected.apNow > 0) {
+    selected.x = x; selected.y = y; selected.apNow--;
+    const terr = terrainAt(MAPS[mapIndex], x, y);
+    if (terr.burn) { selected.hpNow -= terr.burn; log.push(`${selected.name} burns on a vent for ${terr.burn}`); }
+    select(selected.apNow > 0 ? selected : null); return;
+  }
+  if (clicked && clicked.side === "player") select(clicked);
+});
+
+document.getElementById("end").onclick = () => { if (phase === "player") enemyTurn(); };
+document.getElementById("skill").onclick = () => {
+  if (!selected || selected.apNow <= 0 || phase !== "player") return;
+  const u = selected;
+  if (u.classId === "blade") {
+    for (const e of units) if (e.side === "enemy" && Math.abs(e.x - u.x) + Math.abs(e.y - u.y) === 1) e.hpNow -= 5;
+    log.push("Cinder Arc sweeps every adjacent enemy for 5");
+  } else if (u.classId === "medic") {
+    const hurt = units.filter((t) => t.side === "player" && t.hpNow > 0 && t.hpNow < t.hp)
+      .sort((a, b) => a.hpNow - b.hpNow)[0];
+    if (hurt) { hurt.hpNow = Math.min(hurt.hp, hurt.hpNow + 10); log.push(`Field Dressing heals ${hurt.name} for 10`); }
+  } else if (u.classId === "pyre") {
+    for (const e of units) if (terrainAt(MAPS[mapIndex], e.x, e.y).burn) e.hpNow -= 6;
+    log.push("Vent Eruption: every vent blasts for 6");
+  } else {
+    log.push(u.skill + " — " + u.skillText);
+  }
+  u.apNow--; checkEnd(); select(u.apNow > 0 ? u : null);
+};
+
+loadMap(0);
+if (shot === "1") select(units[0]);
+if (shot === "2") { loadMap(2); select(units[0]); }
+if (shot === "3") { loadMap(3); units[4].hpNow = 9; units[5].hpNow = 4; log.push("Archer on the hill: +2 damage, forest below cuts the reply"); select(units[1]); }
+if (shot === "4") {
+  loadMap(4);
+  for (const u of units) if (u.side === "enemy") u.hpNow = 0;
+  log.push("EMBERFALL IS YOURS — campaign complete in " + round + " rounds");
+}
+draw();
+</script>
+</body>
+</html>
